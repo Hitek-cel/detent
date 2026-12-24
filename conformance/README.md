@@ -19,6 +19,18 @@ what the code does. To regenerate it after a deliberate change:
 npm run vectors
 ```
 
+**The rail is simulated.** Every number in `expect`, `charges` included, comes
+from the test suite's in-process rail and facilitator, not from a real chain.
+It is a fact about this harness, not a rate. A run against a real rail would be
+published as a separate vector set, not merged into this one.
+
+**The envelope is stable.** One object per vector, `expect` carrying the server
+facts, with field names as published below. If the shape ever has to change,
+the file gets a version field and the old shape stays readable; fields are not
+renamed silently. Other fixture sets may reuse the envelope and add a sibling
+block such as `clientExpect` for the client's half. Detent's generated file
+does not carry one.
+
 ## Fields
 
 | Field | Meaning |
