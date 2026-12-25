@@ -118,6 +118,9 @@ export type SettlementProbe = {
   asset: string;
   payer: string;
   nonce: string;
+  /** Who must have been paid, and at least how much in atomic units, for this payment to count as settled. */
+  payTo: string;
+  amountMicros: number;
   method: TransferMethod;
   /** Milliseconds. After this the payment can no longer land. */
   expiresAt: number;
@@ -126,14 +129,26 @@ export type SettlementProbe = {
 };
 
 /**
- * The crash-recovery oracle: has this exact payment moved money?
+ * The crash-recovery oracle: has this exact payment paid this seller?
  *
- * Answer "settled" only when it has. Answer "unsettled" when it has not YET —
- * the bridge decides from the payment's own expiry whether it still can. Throw
- * when the question cannot be answered; the bridge then waits rather than
- * guesses.
+ *   settled      `payTo` received at least `amountMicros` from this payment.
+ *   cannot_land  it did not, and the chain proves it never will.
+ *   pending      not yet, and it still could.
+ *   unsettled    not yet, and the oracle cannot say if it still could. The
+ *                bridge then decides from the payment's expiry and its own clock.
+ *
+ * Throw when the question cannot be answered; the bridge then waits rather
+ * than guesses.
+ *
+ * A used nonce is NOT proof of payment. The buyer owns the nonce and can use
+ * it up without paying: `cancelAuthorization` in EIP-3009, a second
+ * authorization over the same nonce that pays someone else, or
+ * `invalidateUnorderedNonces` in Permit2. An oracle that answers "settled" from
+ * the nonce alone gives paid responses away.
  */
-export type SettlementOracle = ((probe: SettlementProbe) => Promise<"settled" | "unsettled">) & {
+export type SettlementAnswer = "settled" | "cannot_land" | "pending" | "unsettled";
+
+export type SettlementOracle = ((probe: SettlementProbe) => Promise<SettlementAnswer>) & {
   /**
    * Optional: the transaction that settled a payment the oracle called
    * "settled", or null if it cannot be found. Used only to fill in the

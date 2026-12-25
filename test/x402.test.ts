@@ -96,7 +96,7 @@ type Auth = { from: string; nonce: string; validBefore: string };
 const authOf = (payload: { payload: Record<string, unknown> }) => payload.payload.authorization as Auth;
 
 /** One server process: its own SDK objects, handler and bridge, over a journal and chain that outlive it. */
-function instance(shared: { journal: Journal; chain: Chain; clock: TestClock }, opts: { oracle?: boolean | "unreachable"; findTx?: boolean | "throws"; flow?: string; pid?: boolean; token?: boolean; replayWindowMs?: number; schemes?: string[]; conform?: boolean } = {}) {
+function instance(shared: { journal: Journal; chain: Chain; clock: TestClock }, opts: { oracle?: boolean | "unreachable"; findTx?: boolean | "throws"; flow?: string; pid?: boolean; token?: boolean; replayWindowMs?: number; schemes?: string[]; conform?: boolean; bindBody?: boolean } = {}) {
   const { journal, chain, clock } = shared;
   const calls = { verify: 0, settle: 0 };
   const control = { fault: "none" as Fault, handlerRuns: 0, hold: undefined as Promise<void> | undefined };
@@ -145,6 +145,7 @@ function instance(shared: { journal: Journal; chain: Chain; clock: TestClock }, 
     ...(opts.oracle === false ? {} : { oracle }),
     ...(opts.replayWindowMs !== undefined ? { replayWindowMs: opts.replayWindowMs } : {}),
     ...(opts.schemes ? { schemes: opts.schemes } : {}),
+    ...(opts.bindBody ? { bindBody: true } : {}),
   });
 
   const app = new Hono();
@@ -1116,6 +1117,8 @@ const PROBE = {
   asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
   payer: "0x3cc0F8ada36C32F605d1764E03279Cc33A476a0A",
   nonce: "0xa7a2ccad325d7e79515c36d917b4e7505e7b0f7d4dd7af21569febfe76e9188b",
+  payTo: SELLER,
+  amountMicros: 10_000,
   method: "eip3009" as const,
   expiresAt: 0,
 };
@@ -1130,21 +1133,38 @@ function rpc(reply: unknown, status = 200) {
   return { fake, seen };
 }
 
-test("oracle: asks the token contract authorizationState(payer, nonce) and believes only a clean word", async () => {
-  const yes = rpc({ jsonrpc: "2.0", id: 1, result: WORD(1) });
-  const oracle = eip3009Oracle({ rpcUrls: { "eip155:8453": "https://rpc.test" }, fetch: yes.fake });
-  assert.equal(await oracle(PROBE), "settled");
+test("oracle: asks the token contract authorizationState(payer, nonce), at the block whose time it checks", async () => {
+  const no = rpcBy({ eth_getBlockByNumber: { number: "0x10", timestamp: "0x64" }, eth_call: WORD(0) });
+  const oracle = eip3009Oracle({ rpcUrls: { "eip155:8453": "https://rpc.test" }, fetch: no.fake });
+  assert.equal(await oracle({ ...PROBE, expiresAt: 101_000 }), "pending", "chain time 100 s, valid until 101 s");
+  assert.equal(await oracle({ ...PROBE, expiresAt: 71_000 }), "pending", "past the deadline, but only by a shallow reorg");
+  assert.equal(await oracle({ ...PROBE, expiresAt: 70_000 }), "cannot_land");
 
-  const call = yes.seen[0]?.body;
-  assert.equal(call?.method, "eth_call");
+  const call = no.seen.find((s) => s.body.method === "eth_call")?.body;
+  assert.equal(call?.params[1], "0x10");
   assert.equal(call?.params[0].to, PROBE.asset);
   assert.equal(
     call?.params[0].data,
     "0xe94a0102" + "0".repeat(24) + PROBE.payer.slice(2).toLowerCase() + PROBE.nonce.slice(2),
   );
+});
 
-  const no = rpc({ jsonrpc: "2.0", id: 1, result: WORD(0) });
-  assert.equal(await eip3009Oracle({ rpcUrls: { "eip155:8453": "u" }, fetch: no.fake })(PROBE), "unsettled");
+/** An endpoint with a fixed result per method. */
+function rpcBy(results: Record<string, unknown>) {
+  const seen: { body: { method: string; params: any[] } }[] = [];
+  const fake = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body));
+    seen.push({ body });
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: results[body.method] }));
+  }) as typeof fetch;
+  return { fake, seen };
+}
+
+test("oracle: a malformed authorizationState answer is not an answer", async () => {
+  for (const bad of ["0x", "yes", null]) {
+    const { fake } = rpcBy({ eth_getBlockByNumber: { number: "0x10", timestamp: "0x64" }, eth_call: bad });
+    await assert.rejects(eip3009Oracle({ rpcUrls: { "eip155:8453": "u" }, fetch: fake })(PROBE), /malformed result/);
+  }
 });
 
 test("oracle: anything short of an answer throws, so the bridge waits instead of guessing", async () => {
@@ -1527,4 +1547,67 @@ test("x402 http(): wrapping is idempotent and returns the same server", () => {
   assert.equal(wrapped, http);
   const once = http.processHTTPRequest;
   assert.equal(detent.http(http).processHTTPRequest, once, "a second call does not wrap again");
+});
+
+test("x402 http(): two copies of one retry racing to finish a settle — the loser gets 409, never a 402", async () => {
+  const w = world({ conform: true });
+  w.control.fault = "fails_clean";
+  const header = await sign(w, { q: "a" });
+  assert.equal((await post(w.app, { q: "a" }, header)).status, 409);
+  w.control.fault = "none";
+  w.clock.advance(STALE + 1);
+
+  const both = await Promise.all([post(w.app, { q: "a" }, header), post(w.app, { q: "a" }, header)]);
+  assert.deepEqual(both.map((r) => r.status).sort(), [200, 409]);
+  assert.equal(w.chain.size, 1);
+  assert.equal(w.control.handlerRuns, 1);
+});
+
+test("x402 http(): a retry while the journal is down gets 503 'retry the same payment', not an invitation to pay again", async () => {
+  let down = false;
+  const inner = memoryJournal();
+  const journal = new Proxy(inner, {
+    get: (t, k, r) => (down && typeof Reflect.get(t, k, r) === "function" ? async () => Promise.reject(new Error("db down")) : Reflect.get(t, k, r)),
+  });
+  const w = world({ conform: true }, journal);
+  const header = await sign(w, { q: "a" });
+  assert.equal((await post(w.app, { q: "a" }, header)).status, 200); // paid, and say the reply was lost
+
+  down = true;
+  const retry = await post(w.app, { q: "a" }, header);
+  assert.equal(retry.status, 503);
+  assert.equal(retry.headers.get("payment-required"), null, "no payment challenge");
+  assert.ok(retry.headers.get("retry-after"));
+  const body = (await retry.json()) as Record<string, string>;
+  assert.equal(body.reason, "detent_unavailable");
+  assert.equal(body.retry, "same_payment");
+
+  down = false;
+  assert.equal((await post(w.app, { q: "a" }, header)).status, 200);
+  assert.equal(w.chain.size, 1);
+});
+
+test("x402: public payment details alone never trigger a read of the whole receipt chain", async () => {
+  let reads = 0;
+  const inner = memoryJournal();
+  const journal: Journal = { ...inner, readChain: () => (reads++, inner.readChain()) };
+  const w = world({}, journal);
+  const header = await sign(w, { q: "a" });
+  assert.equal((await post(w.app, { q: "a" }, header)).status, 200);
+  const forged = decodePaymentSignatureHeader(header);
+  delete (forged as { extensions?: unknown }).extensions;
+  reads = 0;
+  for (let i = 0; i < 5; i++) assert.equal((await post(w.app, { q: "a" }, encodePaymentSignatureHeader(forged))).status, 402);
+  assert.equal(reads, 0);
+});
+
+test("x402: with bindBody, a retry with a different body is refused instead of getting the first one's answer", async () => {
+  const w = world({ bindBody: true });
+  const header = await sign(w, { q: "a" });
+  assert.equal((await post(w.app, { q: "a" }, header)).status, 200);
+  assert.equal(reasonOf(await post(w.app, { q: "b" }, header)), "payment_already_used");
+  const same = await post(w.app, { q: "a" }, header);
+  assert.deepEqual(await same.json(), { answer: "answer to a", run: 1 });
+  assert.equal(w.control.handlerRuns, 1);
+  assert.equal(w.chain.size, 1);
 });

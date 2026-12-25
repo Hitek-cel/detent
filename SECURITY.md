@@ -35,9 +35,13 @@ into it, that is worth a report too.
 
 - **The journal is durable and honest.** `append` must be write-ahead and
   compare-and-set. The conformance kit checks an adapter against the contract.
-- **The oracle's RPC endpoint is trusted.** A node that lies about
-  `authorizationState` can make Detent deliver unpaid work or void a real
-  charge. Use an endpoint you would trust with that decision.
+- **The oracle's RPC endpoint is trusted.** A node that lies about state, logs
+  or block times can make Detent deliver unpaid work or void a real charge. Use
+  an endpoint you would trust with that decision, and one that serves
+  `eth_getLogs`: without it a paid caller whose settle reply was lost waits.
+- **A custom oracle answers for the payment, not the nonce.** A buyer can use up
+  a nonce without paying (`cancelAuthorization`, or Permit2's
+  `invalidateUnorderedNonces`). Say `settled` only when the seller was paid.
 - **Transport is TLS.** The replay token and the payment header travel in
   request headers. Anyone who can read them in transit can use them.
 - **`staleMs` exceeds your slowest handler plus the facilitator timeout.** A

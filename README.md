@@ -65,7 +65,7 @@ built next.
 
 ## Status
 
-**0.6.0. Not yet used in production by anyone, including its author.**
+**0.7.0. Not yet used in production by anyone, including its author.**
 
 - It plugs into the official SDK (`@x402/core` 2.30 and 2.31, tested with `@x402/hono`
   and `@x402/fetch`). The official client pays an official server through it.
@@ -266,6 +266,8 @@ stateDiagram-v2
     settling --> stuck: outcome unknowable
     delivered --> [*]
     void --> [*]
+    stuck --> delivered: operator asks again, it paid
+    stuck --> void: operator asks again, it did not
     stuck --> [*]
 ```
 
@@ -281,11 +283,16 @@ process next, a payment that lands has something to deliver.
 
 **Never trust a failed settle.** A settle can broadcast and then time out, or
 land and lose its response. On any failure Detent asks an oracle instead of
-believing the facilitator. `eip3009Oracle` is one read-only `eth_call` to the
-token contract: `authorizationState(payer, nonce)` is true exactly when that
-authorization moved money. If it did, the caller gets the response. If it did
-not, the payment stays `settling` until its own `validBefore` passes, because
-until then it still could. When the facilitator's reply was lost, the oracle
+believing the facilitator. `eip3009Oracle` asks the token contract, read-only.
+A used authorization is not proof of payment: the buyer can use it up without
+paying, by cancelling it or by signing it again to pay someone else. So the
+oracle finds the transaction and checks that at least the price moved from the
+payer to you. If it did, the caller gets the response. If the authorization
+went elsewhere, the payment is `void` and nothing is released. If it is unused,
+the payment stays `settling` until the chain's own clock passes its
+`validBefore`, because until then it still could land. That check needs an RPC
+endpoint that serves `eth_getLogs`; without one, a payment whose settle reply
+was lost waits, and ends `stuck` rather than being released on a guess. When the facilitator's reply was lost, the oracle
 also looks up the transaction that used the authorization (its
 `AuthorizationUsed` event, searched only within the payment's own time window),
 so a recovered payment still has a settlement link in the report and on its
@@ -307,7 +314,10 @@ and must come from the same payer.
 
 **`stuck` is deliberate.** A payment that expired with no way to learn whether
 it landed is neither voided (which could hide a charge) nor marked delivered
-(which could invent one). It raises an alarm for a human.
+(which could invent one). It raises an alarm for a human. When the chain can be
+read again, `detent.recover(invoiceId)` asks it again and closes the payment
+properly. If you checked the chain yourself, `detent.resolveStuck(invoiceId,
+{ paid: true, transaction })` or `{ paid: false }` records what you found.
 
 ### Options
 
@@ -318,6 +328,7 @@ it landed is neither voided (which could hide a charge) nor marked delivered
 | `signer` | none | Signs a hash-chained receipt for every delivered payment. |
 | `staleMs` | 120 s | How long a claim may sit before its worker is presumed dead. Must exceed your slowest handler plus the facilitator timeout. |
 | `replayWindowMs` | 10 min | How long a paid response stays collectable. `0` turns replay off. |
+| `bindBody` | `false` | Make the JSON body part of what a payment bought, so a retry with a different body is refused. |
 | `maxResponseBytes` | 256 KiB | Larger responses settle normally but are not stored for replay. |
 | `schemes` | `["exact"]` | Schemes Detent journals. Others pass through untouched. |
 | `onAlarm` | none | `settled_unrecorded`, `settlement_unresolved`, `stuck`, `journal_error`. Wire it to your pager. |
@@ -386,24 +397,27 @@ escrow contract.
   Without a stable identifier, Detent cannot tell a re-signed purchase from a
   new one. (Thanks to [Selliksss](https://github.com/Selliksss), who caught
   this by running the demo.)
-- **A request is method, path and query.** The body is not part of what a
-  replay is matched against.
+- **A request is method, path and query, unless you set `bindBody`.** Without
+  it the body is not compared, so the same payment sent with a different body
+  gets the first body's answer. Set it when the body says what is being sold.
 - **Stored responses stay in the journal.** They are your callers' data at
   rest. Encrypt the volume, and purge old rows on your own schedule; there is
   no purge API yet.
 - **The oracle covers EIP-3009.** Permit2 and non-EVM payments have none yet,
-  so an unclear settle there waits for the caller's retry or ends `stuck`.
+  so an unclear settle there waits for the caller's retry or ends `stuck`. If
+  you write one, never answer `settled` from a used nonce alone: Permit2 nonces
+  can be invalidated without paying, just as EIP-3009 ones can be cancelled.
   The oracle is only as honest as the RPC endpoint you give it.
 - **Amounts must fit a safe integer** of atomic units. That is 9 billion USDC;
   an 18-decimal token overflows at 0.009 of a token and is refused.
 - **Pinned to SDK behaviour.** Detent relies on the SDK passing one payload
   object through every hook of a request, and on its hook order. Both are
-  pinned by tests against 2.30 and 2.31; a future SDK that changes them fails the
+  pinned by tests against 2.30, 2.31 and 2.35; a future SDK that changes them fails the
   build here, not your payments silently.
 
 ## What is proven
 
-`npm test` — 133 tests. No network, no server, no API keys. The Postgres suites
+`npm test` — 162 tests. No network, no server, no API keys. The Postgres suites
 run a real PostgreSQL in-process via PGlite.
 
 - **The bridge against the real SDK** — `@x402/fetch` signs real EIP-3009

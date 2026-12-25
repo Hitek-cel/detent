@@ -2,6 +2,7 @@ export { detentX402, x402InvoiceId } from "./bridge.ts";
 export type { X402Alarm, X402Detent, X402DetentOptions } from "./bridge.ts";
 export { eip3009Oracle } from "./oracle.ts";
 export type {
+  SettlementAnswer,
   SettlementOracle,
   SettlementProbe,
   TransferMethod,

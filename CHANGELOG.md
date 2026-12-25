@@ -3,7 +3,37 @@
 0.3.0 is the first version published to npm. Earlier versions existed only in
 this repository.
 
-## Unreleased
+## 0.7.0 — 2026-12-24
+
+- **Security: a buyer could get a paid response without paying.** Affects
+  0.6.0 and earlier (as `latch402` too) when `eip3009Oracle` is configured.
+  The oracle took `authorizationState` = used as proof that the payment had
+  settled. The buyer can use an authorization up without paying: cancel it
+  on chain, or sign a second one over the same nonce that pays someone else,
+  while the handler runs. The settle then failed, the oracle said "settled",
+  and the response was released. The oracle now finds the transaction and
+  requires the token to have moved at least the price from the payer to the
+  seller under that authorization. **It therefore needs an RPC endpoint that
+  serves `eth_getLogs`.** On 2026-12-24 `https://mainnet.base.org` refused it;
+  use a provider that does not.
+- **A lagging node or a fast local clock can no longer void a payment that
+  landed.** Whether a payment can still land is now judged by the chain's own
+  block time, at the same block the state is read from.
+- **`stuck` is no longer a dead end.** `recover(invoiceId)` asks the oracle again,
+  and the new `resolveStuck` records what an operator found by hand.
+- **Two copies of one retry finishing the same settle: the loser gets `409`,
+  not a `402`.** So does a retry that finds the journal gone at that point.
+- **With `detent.http()`, a paid request that arrives while the journal is down
+  gets `503` and "retry this same payment"** instead of a `402` inviting a new
+  signature for something that may already be paid.
+- **Someone else's public payment details no longer trigger a read of the whole
+  receipt chain.** The replay token is checked first.
+- **New option `bindBody`:** the JSON body becomes part of what a payment bought.
+- **For custom oracles:** `SettlementProbe` now carries `payTo` and
+  `amountMicros`, and an oracle may also answer `pending` or `cannot_land`.
+  `settled` and `unsettled` keep working, but check that yours does not say
+  `settled` for a used nonce alone.
+- Checked against x402 SDK 2.35.0.
 
 - **Crash vectors for the x402 recovery spec.** `conformance/x402-recovery-control12.json`
   holds 29 vectors in the format proposed for control 12 of the recovery

@@ -26,7 +26,7 @@ None of this is exotic. These are retries and timeouts.
 
 - **One claim per payment.** A payment is identified the way the chain identifies it: by payer and nonce. The claim is an atomic insert made after the facilitator verifies the payment and before the handler runs, so of any number of concurrent copies exactly one proceeds. Claiming after verification means junk headers can't fill the database.
 - **Store the response before asking for the money.** Whatever happens to the process next, a payment that lands has something to deliver.
-- **Never trust a failed settle.** On any failure, Detent asks the token contract directly — USDC's `authorizationState(payer, nonce)` is true exactly when that authorization moved money. If it did, the caller gets the stored response.
+- **Never trust a failed settle.** On any failure, Detent asks the token contract directly — not just whether the authorization was used, because a buyer can use one up without paying, by cancelling it. It finds the transaction and checks that the price moved to the seller. If it did, the caller gets the stored response. (An earlier version of this page, and Detent up to 0.6.0, treated "used" as "paid". That was wrong.)
 - **Recovery never charges.** A sweep finishes payments whose process died. It only learns what already happened: delivered if the chain says it settled, void once it can no longer land.
 
 ## The replay problem I didn't expect

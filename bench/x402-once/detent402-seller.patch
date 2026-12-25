@@ -1,0 +1,92 @@
+diff --git a/bench/lib/seller.mjs b/bench/lib/seller.mjs
+index d21aa31..bfc342c 100644
+--- a/bench/lib/seller.mjs
++++ b/bench/lib/seller.mjs
+@@ -4,8 +4,10 @@ import { createServer } from 'node:http';
+ import { createHash } from 'node:crypto';
+ import { x402ResourceServer, HTTPFacilitatorClient } from '@x402/core/server';
+ import { x402HTTPResourceServer } from '@x402/core/http';
+-import { decodePaymentSignatureHeader } from '@x402/core/http';
++import { decodePaymentSignatureHeader, decodePaymentResponseHeader } from '@x402/core/http';
+ import { ExactEvmScheme } from '@x402/evm/exact/server';
++import { memoryJournal } from 'detent402';
++import { detentX402, eip3009Oracle } from 'detent402/x402';
+ 
+ /** Same number for the same inputs on every run, so both clients face the same bad luck. */
+ function unit(...parts) {
+@@ -18,18 +20,26 @@ function unit(...parts) {
+  *   50% of faults drop the connection after the payment settled (the case that matters),
+  *   25% answer 503 after it settled, 25% drop the connection before settling (harmless, nothing moved).
+  * replay: when true, the seller remembers each payment nonce and serves the same answer again instead of charging.
++ * detent: { rpcUrl } puts detent402 on the resource server instead. Nothing is remembered here: a re-sent payment goes
++ *   through the official verify path, and detent402's hooks decide. As in the replay row, a replayed answer is not faulted.
+  */
+-export async function startSeller({ facilitatorUrl, network, payTo, asset, amount, maxTimeoutSeconds = 60, faults = { rate: 0, seed: 'x' }, replay = false, port = 0 }) {
++export async function startSeller({ facilitatorUrl, network, payTo, asset, amount, maxTimeoutSeconds = 60, faults = { rate: 0, seed: 'x' }, replay = false, detent: detentOptions, port = 0 }) {
+   const resourceServer = new x402ResourceServer(new HTTPFacilitatorClient({ url: facilitatorUrl })).register('eip155:*', new ExactEvmScheme());
++  const detent = detentOptions && detentX402(resourceServer, {
++    journal: memoryJournal(),
++    oracle: eip3009Oracle({ rpcUrls: { [network]: detentOptions.rpcUrl } }),
++  });
+   await resourceServer.initialize();
+   const routes = {
+     'GET /item/*': {
+       accepts: { scheme: 'exact', network, payTo, price: { amount, asset, extra: { name: 'USDC', version: '2' } }, maxTimeoutSeconds },
+       description: 'One paid item',
+       mimeType: 'application/json',
++      ...(detent ? { extensions: detent.declare() } : {}),
+     },
+   };
+-  const httpServer = new x402HTTPResourceServer(resourceServer, routes);
++  const plainServer = new x402HTTPResourceServer(resourceServer, routes);
++  const httpServer = detent ? detent.http(plainServer) : plainServer;
+   await httpServer.initialize();
+ 
+   const seen = new Map(); // url -> number of paid requests so far
+@@ -82,6 +92,16 @@ export async function startSeller({ facilitatorUrl, network, payTo, asset, amoun
+     try {
+       const result = await httpServer.processHTTPRequest({ adapter, path: url.pathname, method: req.method, paymentHeader: header });
+       if (result.type === 'payment-error') {
++        if (header && result.response.status === 200) {
++          // The SDK reports a hook's stored answer this way. If it had to finish the settlement first, count that too.
++          stats.replays++;
++          const { transaction } = decodePaymentResponseHeader(result.response.headers['PAYMENT-RESPONSE']);
++          if (!stats.log.some((entry) => entry.transaction === transaction)) {
++            stats.settledBySeller++;
++            stats.log.push({ url: url.pathname, nonce, transaction });
++          }
++          return respond(200, result.response.headers, result.response.body);
++        }
+         if (header) {
+           stats.rejected++;
+           stats.rejections.push({ url: url.pathname, status: result.response.status, body: JSON.stringify(result.response.body ?? null).slice(0, 300), header: result.response.headers['PAYMENT-REQUIRED'] ? 'has PAYMENT-REQUIRED' : 'none' });
+diff --git a/bench/run.mjs b/bench/run.mjs
+index c56636f..0c61d67 100644
+--- a/bench/run.mjs
++++ b/bench/run.mjs
+@@ -93,8 +93,8 @@ async function main() {
+   const buyerBalance = await balance(env.buyer.address);
+   console.log(`Environment: ${env.label}`);
+   console.log(`Buyer ${env.buyer.address} holds ${formatUnits(buyerBalance, 6)} USDC; ${N} purchases of ${formatUnits(BigInt(AMOUNT), 6)} USDC each`);
+-  // Six rows, and the stock client can pay up to (retries + 1) times for one item.
+-  const worstCase = BigInt(AMOUNT) * BigInt(N) * BigInt(RETRIES + 1) * 6n;
++  // Eight rows, and the stock client can pay up to (retries + 1) times for one item.
++  const worstCase = BigInt(AMOUNT) * BigInt(N) * BigInt(RETRIES + 1) * 8n;
+   if (buyerBalance < worstCase) {
+     throw new Error(`The buyer ${env.buyer.address} needs at least ${formatUnits(worstCase, 6)} USDC on ${env.network} and has ${formatUnits(buyerBalance, 6)}.${values.network === 'base-sepolia' ? ' Get test USDC at https://faucet.circle.com (choose Base Sepolia, USDC) and run again.' : ''}`);
+   }
+@@ -103,12 +103,13 @@ async function main() {
+     { id: 'no-faults', title: 'No faults (sanity check)', rate: 0, replay: false },
+     { id: 'faults-plain-seller', title: `${Math.round(FAULT_RATE * 100)}% of paid requests hit a fault; seller does not replay`, rate: FAULT_RATE, replay: false },
+     { id: 'faults-replaying-seller', title: `${Math.round(FAULT_RATE * 100)}% of paid requests hit a fault; seller replays a settled payment`, rate: FAULT_RATE, replay: true },
++    { id: 'faults-detent402-seller', title: `${Math.round(FAULT_RATE * 100)}% of paid requests hit a fault; seller runs detent402`, rate: FAULT_RATE, replay: false, detent: { rpcUrl: env.rpcUrl } },
+   ];
+ 
+   const results = [];
+   for (const scenario of scenarios) {
+     for (const make of [stockFetch, (o) => onceFetch(o, { [env.network]: env.rpcUrl })]) {
+-      const seller = await startSeller({ facilitatorUrl: env.facilitatorUrl, network: env.network, payTo: env.payTo, asset: env.asset, amount: AMOUNT, faults: { rate: scenario.rate, seed: SEED }, replay: scenario.replay });
++      const seller = await startSeller({ facilitatorUrl: env.facilitatorUrl, network: env.network, payTo: env.payTo, asset: env.asset, amount: AMOUNT, faults: { rate: scenario.rate, seed: SEED }, replay: scenario.replay, detent: scenario.detent });
+       const client = make({ account: env.buyer, chain: env.chain, rpcUrl: env.rpcUrl, network: env.network, spendControls: env.spendControls });
+       const startBlock = await publicClient.getBlockNumber({ cacheTime: 0 });
+       const startBalance = await balance(env.payTo);

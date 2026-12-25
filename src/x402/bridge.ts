@@ -9,6 +9,7 @@ import type {
   Abort,
   AfterVerifyDirective,
   BeforeVerifyDirective,
+  SettlementAnswer,
   SettlementOracle,
   SettlementProbe,
   TransferMethod,
@@ -82,25 +83,30 @@ const TOKEN = /^[0-9a-f]{32}$/;
  *                        and an operator has been alarmed (`stuck`). Signing
  *                        again could pay twice. The reason in the body tells it
  *                        apart from a server-health 503.
+ *   detent_unavailable   503, Retry-After: the journal cannot be read, so this
+ *                        payment may be new, in flight or already settled. Not
+ *                        knowing is not a reason to ask for a second one.
  */
-const IN_FLIGHT = new Set(["payment_in_progress", "payment_unresolved"]);
+const IN_FLIGHT = new Set(["payment_in_progress", "payment_unresolved", "detent_unavailable"]);
 
 function inFlightResponse(reason: string) {
   return {
-    status: reason === "payment_unresolved" ? 503 : 409,
+    status: reason === "payment_in_progress" ? 409 : 503,
     headers: {
       "Content-Type": "application/json",
       "Cache-Control": "no-store",
-      ...(reason === "payment_in_progress" ? { "Retry-After": "2" } : {}),
+      ...(reason === "payment_unresolved" ? {} : { "Retry-After": reason === "payment_in_progress" ? "2" : "5" }),
     },
     body: {
-      error: "operation_in_flight",
+      error: reason === "detent_unavailable" ? "payment_state_unavailable" : "operation_in_flight",
       reason,
       retry: "same_payment",
       message:
         reason === "payment_unresolved"
           ? "This payment's outcome is not known yet and the seller has been alerted. Do not sign a new payment; retry this same one later."
-          : "This payment is still being processed. Retry this same payment; do not sign a new one.",
+          : reason === "detent_unavailable"
+            ? "The seller cannot read its payment records right now. Do not sign a new payment; retry this same one shortly."
+            : "This payment is still being processed. Retry this same payment; do not sign a new one.",
     },
   };
 }
@@ -116,6 +122,8 @@ const LEGAL: Partial<Record<State, readonly State[]>> = {
   // settling -> settling: a resumed settle appends a fresh entry so the
   // attempt cap counts something.
   settling: ["settling", "delivered", "void", "stuck"],
+  // Only by `recover` or `resolveStuck`, never by a request or the sweep.
+  stuck: ["delivered", "void"],
 };
 
 export type X402Alarm = {
@@ -156,6 +164,14 @@ export type X402DetentOptions = {
    * for this long. 0 disables replay. Default 10 minutes.
    */
   replayWindowMs?: number;
+  /**
+   * Make the request body part of what a payment bought. A retry with a
+   * different body is then refused instead of getting the first one's answer.
+   * Turn it on when the body says what is being sold (a prompt, an order) and
+   * your callers resend it unchanged. Reads the parsed JSON body through the
+   * SDK's adapter; a body it cannot parse is not compared. Default false.
+   */
+  bindBody?: boolean;
   /** Responses larger than this are settled but not stored for replay. Default 256 KiB. */
   maxResponseBytes?: number;
   /** How many times one payment may be sent to settle. Default 3. */
@@ -181,8 +197,18 @@ export type X402Detent = {
   declare(): Record<string, unknown>;
   /** Finish or close every x402 payment left in flight longer than `olderThanMs`. Run on a timer. */
   sweep(olderThanMs?: number, limit?: number): Promise<{ invoiceId: string; state: State }[]>;
-  /** Finish or close one payment. Leaves a claim alone until it is stale. */
+  /**
+   * Finish or close one payment. Leaves a claim alone until it is stale. On a
+   * `stuck` payment it asks the oracle again: once the chain can be read, the
+   * payment ends `delivered` or `void` like any other.
+   */
   recover(invoiceId: string): Promise<State>;
+  /**
+   * Close a `stuck` payment by hand, after checking the chain yourself. Say
+   * `paid` only if the seller received the money: a used or cancelled
+   * authorization is not proof of that.
+   */
+  resolveStuck(invoiceId: string, finding: { paid: true; transaction: string } | { paid: false }): Promise<State>;
   chain(): Promise<SignedReceipt[]>;
   /**
    * Wraps the SDK's `x402HTTPResourceServer` so a payment Detent is still
@@ -306,7 +332,11 @@ export function x402InvoiceId(payload: X402Payload, requirements: X402Requiremen
 }
 
 /** What the request was, so a stored response is only ever replayed to the request that bought it. */
-function describeRequest(payload: X402Payload, transportContext: unknown): { hash: string; sku: string } {
+async function describeRequest(
+  payload: X402Payload,
+  transportContext: unknown,
+  bindBody: boolean,
+): Promise<{ hash: string; sku: string }> {
   const request = record(record(transportContext)?.request);
   if (!request) {
     const url = payload.resource?.url ?? "";
@@ -323,7 +353,11 @@ function describeRequest(payload: X402Payload, transportContext: unknown): { has
   } catch {
     query = {};
   }
-  return { hash: hashRequest({ method, path, query }), sku: text(request.routePattern) ?? path };
+  let body: unknown;
+  if (bindBody && typeof adapter?.getBody === "function") {
+    body = await (adapter.getBody as () => unknown).call(adapter);
+  }
+  return { hash: hashRequest({ method, path, query, ...(body === undefined ? {} : { body }) }), sku: text(request.routePattern) ?? path };
 }
 
 function tokenHashOf(payload: X402Payload): string | undefined {
@@ -381,7 +415,7 @@ export function detentX402(server: X402HookRegistry, options: X402DetentOptions)
   const resKey = (invoiceId: string) => `x402res_${invoiceId}`;
   const setKey = (invoiceId: string) => `x402set_${invoiceId}`;
 
-  function factsOf(ctx: X402VerifyContext): Facts {
+  async function factsOf(ctx: X402VerifyContext): Promise<Facts> {
     const { paymentPayload: payload, requirements } = ctx;
     const id = identify(payload, requirements);
 
@@ -399,7 +433,7 @@ export function detentX402(server: X402HookRegistry, options: X402DetentOptions)
         ? seconds * 1000
         : clock.now() + (requirements.maxTimeoutSeconds ?? 300) * 1000;
 
-    const request = describeRequest(payload, ctx.transportContext);
+    const request = await describeRequest(payload, ctx.transportContext, options.bindBody === true);
     const tokenHash = tokenHashOf(payload);
     return {
       ...(tokenHash ? { tokenHash } : {}),
@@ -448,21 +482,23 @@ export function detentX402(server: X402HookRegistry, options: X402DetentOptions)
   }
 
   /**
-   * Did this payment move money? "cannot_land" is only ever concluded from an
-   * oracle that answered AFTER the payment expired: an authorization that is
-   * unused past its own deadline can no longer be used.
+   * Did this payment pay the seller? "cannot_land" comes from the oracle, or
+   * from one that answered a plain "unsettled" AFTER the payment expired: an
+   * authorization that is unused past its own deadline can no longer be used.
    */
   async function statusOf(snap: InvoiceSnapshot): Promise<"settled" | "cannot_land" | "pending" | "unknown"> {
     if (!options.oracle) return "unknown";
     const { quote } = snap;
     const expired = clock.now() > quote.expiresAt + expiryGraceMs;
-    let answer: "settled" | "unsettled";
+    let answer: SettlementAnswer;
     try {
       answer = await options.oracle(probeOf(snap));
     } catch {
       return "unknown";
     }
-    if (answer === "settled") return "settled";
+    if (answer === "settled" || answer === "cannot_land" || answer === "pending") return answer;
+    // Anything that is not an answer is not a reason to close a payment.
+    if (answer !== "unsettled") return "unknown";
     return expired ? "cannot_land" : "pending";
   }
 
@@ -476,6 +512,8 @@ export function detentX402(server: X402HookRegistry, options: X402DetentOptions)
       asset: quote.asset,
       payer: quote.payer,
       nonce: quote.nonce,
+      payTo: quote.payTo,
+      amountMicros: quote.amountMicros,
       method: methodOf(snap),
       expiresAt: quote.expiresAt,
       ...(first ? { openedAt: first } : {}),
@@ -562,7 +600,7 @@ export function detentX402(server: X402HookRegistry, options: X402DetentOptions)
   ): Promise<void> {
     const id = snap.quote.invoiceId;
     await journal.putResult(setKey(id), clone(settle));
-    await advance(id, "settling", snap.seq, "delivered", { reference: settle.transaction, ...evidence });
+    await advance(id, snap.state, snap.seq, "delivered", { reference: settle.transaction, ...evidence });
     const response = await storedResponse(id);
     await writeReceipt(snap.quote, {
       resultHash: response?.hash || null,
@@ -571,7 +609,8 @@ export function detentX402(server: X402HookRegistry, options: X402DetentOptions)
   }
 
   /**
-   * Settle the one ambiguous state against the chain. Never initiates a
+   * Settle the one ambiguous state against the chain, or ask again about a
+   * payment that ended `stuck` because nothing could answer at the time. Never initiates a
    * charge: it only learns what already happened, or that nothing still can.
    */
   async function resolveSettling(snap: InvoiceSnapshot): Promise<State> {
@@ -601,21 +640,21 @@ export function detentX402(server: X402HookRegistry, options: X402DetentOptions)
         return "delivered";
       }
       if (status === "cannot_land") {
-        await advance(id, "settling", snap.seq, "void", { reason: "settlement_never_landed", confirmed: true });
+        await advance(id, snap.state, snap.seq, "void", { reason: "settlement_never_landed", confirmed: true });
         return "void";
       }
-      if (status === "unknown" && clock.now() > snap.quote.expiresAt + expiryGraceMs) {
+      if (snap.state === "settling" && status === "unknown" && clock.now() > snap.quote.expiresAt + expiryGraceMs) {
         // Expired, and nothing can say whether it landed first. Guessing
         // "void" could hide a charge; guessing "delivered" could invent one.
         await advance(id, "settling", snap.seq, "stuck", { reason: "settlement_outcome_unknown" });
         alarm({ kind: "stuck", invoiceId: id });
         return "stuck";
       }
-      return "settling";
+      return snap.state;
     } catch (error) {
       if (error instanceof JournalConflictError) {
         // Another worker resolved it first. Theirs is the answer.
-        return (await journal.get(id))?.state ?? "settling";
+        return (await journal.get(id))?.state ?? snap.state;
       }
       throw error;
     }
@@ -703,7 +742,6 @@ export function detentX402(server: X402HookRegistry, options: X402DetentOptions)
     const busy = abort("payment_in_progress", "This payment is already being processed");
     switch (snap.state) {
       case "delivered": {
-        await backfillReceipt(snap);
         const response = await storedResponse(snap.quote.invoiceId);
         if (own) return replay(payload, snap, facts, response);
         // A new signature for a purchase that already settled. Let the
@@ -783,7 +821,7 @@ export function detentX402(server: X402HookRegistry, options: X402DetentOptions)
     if (!covers(ctx)) return;
     const payload = ctx.paymentPayload;
     try {
-      const facts = factsOf(ctx);
+      const facts = await factsOf(ctx);
       const mine: Seen = { facts };
       seen.set(payload, mine);
       const pid = paymentIdOf(payload);
@@ -817,7 +855,7 @@ export function detentX402(server: X402HookRegistry, options: X402DetentOptions)
     } catch (error) {
       if (error instanceof UnsupportedPayment) return abort("detent_unsupported_payment", error.message);
       alarm({ kind: "journal_error", error });
-      return abort("detent_unavailable", "Payment journal unavailable; nothing was charged");
+      return abort("detent_unavailable", "Payment journal unavailable; retry this same payment");
     }
   }
 
@@ -855,6 +893,12 @@ export function detentX402(server: X402HookRegistry, options: X402DetentOptions)
         if (!response?.replayable) {
           claims.delete(payload);
           return abort("payment_in_progress", "This payment's response was not stored; it cannot be finished here");
+        }
+        if (held.mode !== "resume") {
+          // Here and not earlier: this reads the whole receipt chain, and up to
+          // now anyone could have sent this payment's public details.
+          const snap = await journal.get(held.invoiceId);
+          if (snap) await backfillReceipt(snap);
         }
         return { skipHandler: true, response: { contentType: response.contentType, body: clone(response.body) } };
       }
@@ -983,17 +1027,20 @@ export function detentX402(server: X402HookRegistry, options: X402DetentOptions)
       return;
     }
 
-    const snap = await journal.get(held.invoiceId);
-    const attempts = snap ? snap.entries.filter((e) => e.state === "settling").length : 0;
-    if (attempts >= maxSettleAttempts) {
-      // An earlier attempt may still land; the sweep finds out. Not a 402.
+    try {
+      const snap = await journal.get(held.invoiceId);
+      const attempts = snap ? snap.entries.filter((e) => e.state === "settling").length : 0;
+      if (attempts >= maxSettleAttempts) throw new Error("detent: settle attempts exhausted for this payment");
+      held.seq = await advance(held.invoiceId, "settling", held.seq, "settling", {
+        attempt: attempts + 1,
+        reentry: true,
+      });
+    } catch (error) {
+      // Out of attempts, beaten by another copy of this retry, or no journal.
+      // Whichever it was, an earlier attempt may still land. Not a 402.
       inFlightSettles.set(ctx.paymentPayload, "payment_in_progress");
-      throw new Error("detent: settle attempts exhausted for this payment");
+      throw error;
     }
-    held.seq = await advance(held.invoiceId, "settling", held.seq, "settling", {
-      attempt: attempts + 1,
-      reentry: true,
-    });
     return;
   });
 
@@ -1103,13 +1150,37 @@ export function detentX402(server: X402HookRegistry, options: X402DetentOptions)
       case "settling":
         if (!isStale(snap)) return snap.state;
         return resolveSettling(snap);
+      case "stuck":
+        return resolveSettling(snap);
       default:
         return snap.state;
     }
   }
 
+  async function resolveStuck(
+    invoiceId: string,
+    finding: { paid: true; transaction: string } | { paid: false },
+  ): Promise<State> {
+    const snap = invoiceId.startsWith(PREFIX) ? await journal.get(invoiceId) : undefined;
+    if (!snap) throw new Error("Unknown x402 payment");
+    if (snap.state !== "stuck") throw new Error(`Only a stuck payment can be resolved by hand; this one is ${snap.state}`);
+    if (!finding.paid) {
+      await advance(invoiceId, "stuck", snap.seq, "void", { reason: "operator_found_unpaid", operator: true });
+      return "void";
+    }
+    if (!text(finding.transaction)) throw new Error("A payment found paid needs the transaction that paid it");
+    const { network, payer } = snap.quote;
+    await markDelivered(
+      snap,
+      { success: true, transaction: finding.transaction, network: network as X402SettleResponse["network"], payer },
+      { recovered: true, operator: true },
+    );
+    return "delivered";
+  }
+
   return {
     recover,
+    resolveStuck,
 
     declare() {
       return {
