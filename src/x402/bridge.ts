@@ -51,7 +51,8 @@ import type {
  */
 
 const PREFIX = "x402_";
-const MAX_PID_SLOTS = 8;
+/** Failed attempts one payer may make under one payment identifier. */
+const MAX_PID_SLOTS = 32;
 const PAYMENT_ID = /^[a-zA-Z0-9_-]{16,128}$/;
 
 /**
@@ -287,6 +288,11 @@ function identify(
   const body = payload.payload ?? {};
   const auth = record(body.authorization);
   const permit = record(body.permit2Authorization);
+  // Only one of them is what the signature covers, and it is the facilitator
+  // that picks which. The other could name any payer and any payment.
+  if ("authorization" in body && "permit2Authorization" in body) {
+    throw new UnsupportedPayment("A payment must carry one authorization, not two");
+  }
   const evm = (payer: string, nonce: string, method: TransferMethod) =>
     [method, requirements.network, requirements.asset.toLowerCase(), payer.toLowerCase(), nonce.toLowerCase()].join(
       "\u0000",
@@ -710,26 +716,46 @@ export function detentX402(server: X402HookRegistry, options: X402DetentOptions)
     return { skip: true as const, result: { isValid: true, payer: snap.quote.payer } };
   }
 
-  const pidBase = (payTo: string, id: string) =>
-    `x402pid_${sha256Hex(`${payTo.toLowerCase()}\u0000${id}`).slice(0, 40)}`;
+  const pidBase = (payTo: string, payer: string, id: string) =>
+    `x402pid_${sha256Hex([payTo.toLowerCase(), ...(payer ? [payer.toLowerCase()] : []), id].join("\u0000")).slice(0, 40)}`;
+
+  /** The payer's purchase under one key, or the first free slot. */
+  async function pidScan(base: string, slots: number, payer?: string): Promise<InvoiceSnapshot | number | undefined> {
+    for (let slot = 0; slot < slots; slot++) {
+      const held = await journal.getResult(`${base}_${slot}`);
+      if (!held) return slot;
+      const owner = text(record(held.payload)?.invoiceId);
+      const snap = owner ? await journal.get(owner) : undefined;
+      if (!snap || snap.state === "void") continue;
+      if (payer === undefined || snap.quote.payer.toLowerCase() === payer.toLowerCase()) return snap;
+    }
+    return undefined;
+  }
 
   /**
-   * Who owns a client-chosen payment identifier. A purchase that ended `void`
-   * gives the identifier up, so a failed attempt never blocks an honest retry.
+   * Which of this payer's purchases holds a client-chosen payment identifier.
+   * Each payer has its own set: an identifier can be guessed, and a stranger's
+   * attempts must not block or use up someone else's. Slots are only written
+   * for payments the facilitator verified, so the payer cannot be made up.
+   *
+   * A purchase that ended `void` gives the identifier up, so a failed attempt
+   * does not block an honest retry, up to MAX_PID_SLOTS of them.
    */
   async function pidOwner(
     payTo: string,
+    payer: string,
     id: string,
   ): Promise<{ kind: "owned"; snap: InvoiceSnapshot } | { kind: "free"; base: string; slot: number } | { kind: "exhausted" }> {
-    const base = pidBase(payTo, id);
-    for (let slot = 0; slot < MAX_PID_SLOTS; slot++) {
-      const held = await journal.getResult(`${base}_${slot}`);
-      if (!held) return { kind: "free", base, slot };
-      const owner = text(record(held.payload)?.invoiceId);
-      const snap = owner ? await journal.get(owner) : undefined;
-      if (snap && snap.state !== "void") return { kind: "owned", snap };
+    const base = pidBase(payTo, payer, id);
+    const found = await pidScan(base, MAX_PID_SLOTS);
+    if (typeof found === "object") return { kind: "owned", snap: found };
+    if (payer) {
+      // 0.7.0 and earlier kept one set of 8 for all payers. A purchase made
+      // then must still be found, or its retry would be charged again.
+      const old = await pidScan(pidBase(payTo, "", id), 8, payer);
+      if (typeof old === "object") return { kind: "owned", snap: old };
     }
-    return { kind: "exhausted" };
+    return found === undefined ? { kind: "exhausted" } : { kind: "free", base, slot: found };
   }
 
   /** Decide what a request may do about a payment the journal already knows. */
@@ -831,7 +857,7 @@ export function detentX402(server: X402HookRegistry, options: X402DetentOptions)
       for (let pass = 0; pass < 3; pass++) {
         delete mine.pid;
         if (pid) {
-          const owner = await pidOwner(ctx.requirements.payTo, pid);
+          const owner = await pidOwner(ctx.requirements.payTo, facts.payer, pid);
           if (owner.kind === "exhausted") {
             return abort("payment_identifier_exhausted", "Too many failed attempts under this payment identifier");
           }
@@ -909,6 +935,9 @@ export function detentX402(server: X402HookRegistry, options: X402DetentOptions)
       if (!mine) return abort("detent_unavailable", "Payment was verified without being seen first");
       const { facts } = mine;
       const { requirements } = ctx;
+      if (facts.payer && ctx.result.payer && facts.payer.toLowerCase() !== ctx.result.payer.toLowerCase()) {
+        return abort("detent_unsupported_payment", "The facilitator verified a different payer than the payment names");
+      }
       const quote: Quote = {
         invoiceId: facts.invoiceId,
         sku: facts.sku,

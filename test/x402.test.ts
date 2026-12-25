@@ -21,6 +21,7 @@ import {
 } from "@x402/extensions/payment-identifier";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
+import { sha256Hex } from "../src/crypto.ts";
 import { memoryJournal } from "../src/adapters/memory-journal.ts";
 import { migrate, postgresJournal, type SqlClient, type SqlExecutor } from "../src/adapters/postgres-journal.ts";
 import { ledgerFacilitator } from "../src/adapters/ledger-facilitator.ts";
@@ -948,19 +949,78 @@ test("x402: a second signature under the same payment identifier is never charge
   assert.deepEqual(await states(w.journal, w), ["delivered"]);
 });
 
-test("x402: another payer cannot collect under someone else's payment identifier", async () => {
+test("x402: another payer under the same payment identifier makes a purchase of its own, and collects nothing of mine", async () => {
   const w = world({ pid: true });
   const id = "pay_0123456789abcdef0123";
   assert.equal((await post(w.app, { q: "a" }, await sign(w, { q: "a" }, id))).status, 200);
 
   const thief = new x402Client();
   registerExactEvmScheme(thief, { signer: privateKeyToAccount(generatePrivateKey()) });
-  const res = await post(w.app, { q: "a" }, await sign({ app: w.app, client: thief }, { q: "a" }, id));
-  assert.equal(res.status, 402);
-  assert.equal(reasonOf(res), "payment_identifier_reused");
-  assert.doesNotMatch(await res.text(), /answer to a/);
-  assert.equal(w.control.handlerRuns, 1);
-  assert.equal(w.chain.size, 1, "and the thief's own payment is not settled either");
+  const res = await post(w.app, { q: "b" }, await sign({ app: w.app, client: thief }, { q: "b" }, id));
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { answer: "answer to b", run: 2 }, "its own answer, from its own run");
+  assert.equal(w.chain.size, 2, "and it paid for it");
+
+  const mine = await post(w.app, { q: "a" }, await sign(w, { q: "a" }, id));
+  assert.deepEqual(await mine.json(), { answer: "answer to a", run: 1 }, "my identifier still leads to my purchase");
+  assert.equal(w.chain.size, 2);
+});
+
+// Reported by Selliksss, GHSA-4m74-9fm5-49xc.
+test("x402: a stranger's failed attempts cannot use up someone else's payment identifier", async () => {
+  const w = world({ pid: true });
+  const id = "pay_0123456789abcdef0123";
+  const stranger = new x402Client();
+  registerExactEvmScheme(stranger, { signer: privateKeyToAccount(generatePrivateKey()) });
+  for (let i = 0; i < 40; i++) {
+    await post(w.app, { fail: true, i }, await sign({ app: w.app, client: stranger }, { fail: true, i }, id));
+  }
+  assert.equal(w.chain.size, 0);
+
+  assert.equal((await post(w.app, { q: "a" }, await sign(w, { q: "a" }, id))).status, 200);
+  assert.equal((await post(w.app, { q: "a" }, await sign(w, { q: "a" }, id))).status, 200);
+  assert.equal(w.chain.size, 1, "and the identifier still protects the buyer from a second charge");
+});
+
+test("x402: a buyer's own failures use up an identifier only after many attempts", async () => {
+  const w = world({ pid: true });
+  const id = "pay_0123456789abcdef0123";
+  for (let i = 0; i < 31; i++) await post(w.app, { fail: true, i }, await sign(w, { fail: true, i }, id));
+  assert.equal((await post(w.app, { q: "a" }, await sign(w, { q: "a" }, id))).status, 200);
+
+  const other = "pay_ffffffffffffffffffff";
+  for (let i = 0; i < 32; i++) await post(w.app, { fail: true, i }, await sign(w, { fail: true, i }, other));
+  const refused = await post(w.app, { q: "a" }, await sign(w, { q: "a" }, other));
+  assert.equal(reasonOf(refused), "payment_identifier_exhausted");
+});
+
+test("x402: a purchase recorded by 0.7.0 keeps its payment identifier after the upgrade", async () => {
+  const w = world({ pid: true });
+  const id = "pay_0123456789abcdef0123";
+  const header = await sign(w, { q: "a" });
+  assert.equal((await post(w.app, { q: "a" }, header)).status, 200);
+  const invoiceId = (await w.detent.chain())[0]!.receipt.invoiceId;
+  // Where 0.7.0 and earlier wrote it: no payer in the key.
+  const old = `x402pid_${sha256Hex(`${SELLER.toLowerCase()}\u0000${id}`).slice(0, 40)}_0`;
+  await w.journal.putResult(old, { invoiceId });
+
+  const again = await post(w.app, { q: "a" }, await sign(w, { q: "a" }, id));
+  assert.deepEqual(await again.json(), { answer: "answer to a", run: 1 });
+  assert.equal(w.chain.size, 1, "not charged again");
+});
+
+test("x402: a payment carrying two authorizations is refused, because the facilitator may charge the other one", async () => {
+  // The SDK's facilitator charges `permit2Authorization` when both are there.
+  // The extra `authorization` is unsigned, so it could name anyone's payment.
+  const w = world();
+  for (const extra of [{ from: "0x3cc0F8ada36C32F605d1764E03279Cc33A476a0A", nonce: "1", deadline: "9999999999" }, null]) {
+    const both = decodePaymentSignatureHeader(await sign(w, { q: "a" }));
+    (both.payload as Record<string, unknown>).permit2Authorization = extra;
+    const res = await post(w.app, { q: "a" }, encodePaymentSignatureHeader(both));
+    assert.equal(reasonOf(res), "detent_unsupported_payment");
+  }
+  assert.equal(w.control.handlerRuns, 0);
+  assert.equal(w.chain.size, 0);
 });
 
 test("x402: a payment identifier cannot be reused for a different request", async () => {

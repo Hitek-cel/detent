@@ -1,6 +1,6 @@
 {
   "name": "detent402",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Settlement safety for paid HTTP and x402: charged if and only if delivered.",
   "type": "module",
   "exports": {

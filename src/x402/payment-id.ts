@@ -13,9 +13,9 @@ import { sha256Hex } from "../crypto.ts";
  *     appendPaymentIdentifierToExtensions(payload.extensions ?? {}, purchasePaymentId(orderId));
  *
  * Same purchase, same identifier, on every retry and after a restart. Pass
- * every part that makes the purchase unique: if your order ids can repeat
- * across buyers, include your wallet address too, or two buyers' purchases
- * will look like one.
+ * every part that makes the purchase unique, and retry from the same wallet:
+ * Detent keeps each payer's identifiers apart. Other sellers may not, so where
+ * order ids can repeat or be guessed, include your wallet address too.
  *
  * The result is a hash, so nothing about the order is revealed to the seller
  * beyond the fact that two payments belong to the same purchase.

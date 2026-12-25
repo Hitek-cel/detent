@@ -65,7 +65,7 @@ built next.
 
 ## Status
 
-**0.7.0. Not yet used in production by anyone, including its author.**
+**0.7.1. Not yet used in production by anyone, including its author.**
 
 - It plugs into the official SDK (`@x402/core` 2.30 and 2.31, tested with `@x402/hono`
   and `@x402/fetch`). The official client pays an official server through it.
@@ -310,7 +310,8 @@ calldata, on a public chain. So "the same payment again" proves nothing. The
 echoes it back with the payment; it travels only inside TLS and never reaches
 the chain. A retry gets the stored response only by presenting it. A new
 signature under an existing `payment-identifier` is verified by the facilitator
-and must come from the same payer.
+and must come from the same payer. Each payer's identifiers are its own, so a
+stranger who guesses one can neither collect under it nor block it.
 
 **`stuck` is deliberate.** A payment that expired with no way to learn whether
 it landed is neither voided (which could hide a charge) nor marked delivered
@@ -391,9 +392,12 @@ escrow contract.
   appendPaymentIdentifierToExtensions(payload.extensions ?? {}, purchasePaymentId(orderId));
   ```
 
-  Same order, same identifier, on every retry and after a restart. If order ids
-  can repeat across buyers, pass your wallet address too:
-  `purchasePaymentId(walletAddress, orderId)`.
+  Same order, same identifier, on every retry and after a restart. **Retry from
+  the same wallet:** an identifier belongs to the wallet that paid, so the same
+  order paid from another wallet is a new purchase. After 32 failed attempts by
+  one wallet an identifier is refused with `payment_identifier_exhausted`. For
+  payments whose payer Detent cannot read (anything but EIP-3009 and Permit2),
+  all buyers share one set, so make those identifiers hard to guess.
   Without a stable identifier, Detent cannot tell a re-signed purchase from a
   new one. (Thanks to [Selliksss](https://github.com/Selliksss), who caught
   this by running the demo.)
@@ -417,7 +421,7 @@ escrow contract.
 
 ## What is proven
 
-`npm test` — 162 tests. No network, no server, no API keys. The Postgres suites
+`npm test` — 166 tests. No network, no server, no API keys. The Postgres suites
 run a real PostgreSQL in-process via PGlite.
 
 - **The bridge against the real SDK** — `@x402/fetch` signs real EIP-3009

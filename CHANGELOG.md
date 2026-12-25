@@ -3,6 +3,23 @@
 0.3.0 is the first version published to npm. Earlier versions existed only in
 this repository.
 
+## 0.7.1 — 2026-12-24
+
+- **Security: a stranger could block a buyer's payment identifier, for free.**
+  Affects 0.7.0 and earlier on routes that declare `payment-identifier`. Eight
+  signed requests that made the handler fail used up an identifier for
+  everyone, so whoever could guess it could stop its owner from paying under
+  it. No money was at risk. Each payer now has its own identifiers, and may
+  fail 32 times under one instead of 8. **Behaviour change:** the same
+  identifier paid from a different wallet is now a new purchase, where it used
+  to be refused. Purchases recorded by earlier versions are still found.
+  Reported by [Selliksss](https://github.com/Selliksss).
+- **Security: a payment carrying both an EIP-3009 and a Permit2 authorization is
+  refused.** The SDK's facilitator charges the Permit2 one; Detent recorded the
+  other, which nothing signs, so a payment could be booked under a payer and
+  nonce that were not its own. A payer the facilitator reports differently
+  from the payload is refused too.
+
 ## 0.7.0 — 2026-12-24
 
 - **Security: a buyer could get a paid response without paying.** Affects
