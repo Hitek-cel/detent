@@ -25,11 +25,14 @@ It is a fact about this harness, not a rate. A run against a real rail would be
 published as a separate vector set, not merged into this one.
 
 **The envelope is stable.** One object per vector, `expect` carrying the server
-facts, with field names as published below. If the shape ever has to change,
-the file gets a version field and the old shape stays readable; fields are not
-renamed silently. Other fixture sets may reuse the envelope and add a sibling
-block such as `clientExpect` for the client's half. Detent's generated file
-does not carry one.
+facts, with field names as published below. Fields are not renamed silently.
+The shape published here has no version field and is **version 1**. Any later
+shape carries `version` in every vector, and version 1 stays readable. A reader
+that meets a version it does not know should report "unknown version", not
+grade it by these field meanings. Other fixture sets may reuse the envelope and
+add a sibling block such as `clientExpect` for the client's half. Detent's
+generated file does not carry one: that means the client's behaviour was **not
+recorded**, not that it passed.
 
 ## Fields
 
