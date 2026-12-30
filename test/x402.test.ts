@@ -94,7 +94,7 @@ function makeClock() {
 type TestClock = ReturnType<typeof makeClock>;
 
 type Auth = { from: string; nonce: string; validBefore: string };
-const authOf = (payload: { payload: Record<string, unknown> }) => payload.payload.authorization as Auth;
+const authOf = (payload: { payload: Record<string, unknown> }) => (payload.payload.authorization ?? payload.payload.sealed) as Auth;
 
 /** One server process: its own SDK objects, handler and bridge, over a journal and chain that outlive it. */
 function instance(shared: { journal: Journal; chain: Chain; clock: TestClock }, opts: { oracle?: boolean | "unreachable"; findTx?: boolean | "throws"; flow?: string; pid?: boolean; token?: boolean; replayWindowMs?: number; schemes?: string[]; conform?: boolean; bindBody?: boolean } = {}) {
@@ -992,6 +992,62 @@ test("x402: a buyer's own failures use up an identifier only after many attempts
   for (let i = 0; i < 32; i++) await post(w.app, { fail: true, i }, await sign(w, { fail: true, i }, other));
   const refused = await post(w.app, { q: "a" }, await sign(w, { q: "a" }, other));
   assert.equal(reasonOf(refused), "payment_identifier_exhausted");
+});
+
+/**
+ * The same payment in a form only the facilitator can read, as with a scheme
+ * Detent does not know: it learns the payer from the facilitator, after the
+ * identifier was looked up.
+ */
+function unreadable(header: string): string {
+  const signed = decodePaymentSignatureHeader(header);
+  const { authorization, ...rest } = signed.payload as Record<string, unknown>;
+  signed.payload = { ...rest, sealed: authorization };
+  return encodePaymentSignatureHeader(signed);
+}
+
+// The limit README states under Limits, pointed out by Selliksss.
+test("x402: limit — buyers whose payer cannot be read share 32 attempts per payment identifier", async () => {
+  const w = world({ pid: true });
+  const buy = async (client: x402Client, body: Record<string, unknown>, id: string) =>
+    post(w.app, body, unreadable(await sign({ app: w.app, client }, body, id)));
+  const stranger = new x402Client();
+  registerExactEvmScheme(stranger, { signer: privateKeyToAccount(generatePrivateKey()) });
+
+  const id = "pay_0123456789abcdef0123";
+  for (let i = 0; i < 31; i++) assert.equal((await buy(stranger, { fail: true, i }, id)).status, 500);
+  assert.equal((await buy(w.client, { q: "a" }, id)).status, 200, "31 failures leave one attempt");
+  assert.equal(w.chain.size, 1);
+
+  const other = "pay_ffffffffffffffffffff";
+  for (let i = 0; i < 32; i++) assert.equal((await buy(stranger, { fail: true, i }, other)).status, 500);
+  const runs = w.control.handlerRuns;
+  const refused = await buy(w.client, { q: "a" }, other);
+  assert.equal(refused.status, 402);
+  assert.equal(reasonOf(refused), "payment_identifier_exhausted");
+  assert.equal(w.control.handlerRuns, runs, "refused before the handler");
+  assert.equal(w.chain.size, 1, "and not charged");
+
+  assert.equal((await buy(w.client, { q: "a" }, "pay_00000000000000000000")).status, 200, "another identifier is unaffected");
+});
+
+test("x402: a buyer whose payer cannot be read never collects, or pays for, another buyer's purchase", async () => {
+  const w = world({ pid: true });
+  const id = "pay_0123456789abcdef0123";
+  assert.equal((await post(w.app, { q: "a" }, unreadable(await sign(w, { q: "a" }, id)))).status, 200);
+
+  const other = new x402Client();
+  registerExactEvmScheme(other, { signer: privateKeyToAccount(generatePrivateKey()) });
+  const res = await post(w.app, { q: "a" }, unreadable(await sign({ app: w.app, client: other }, { q: "a" }, id)));
+  assert.equal(res.status, 402);
+  assert.equal(reasonOf(res), "payment_identifier_reused");
+  assert.doesNotMatch(await res.text(), /answer to a/);
+  assert.equal(w.chain.size, 1, "the second buyer is not charged");
+
+  const again = await post(w.app, { q: "a" }, unreadable(await sign(w, { q: "a" }, id)));
+  assert.deepEqual(await again.json(), { answer: "answer to a", run: 1 }, "the first buyer still gets their result");
+  assert.equal(w.control.handlerRuns, 1);
+  assert.equal(w.chain.size, 1);
 });
 
 test("x402: a purchase recorded by 0.7.0 keeps its payment identifier after the upgrade", async () => {

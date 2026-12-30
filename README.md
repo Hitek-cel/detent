@@ -397,7 +397,8 @@ escrow contract.
   order paid from another wallet is a new purchase. After 32 failed attempts by
   one wallet an identifier is refused with `payment_identifier_exhausted`. For
   payments whose payer Detent cannot read (anything but EIP-3009 and Permit2),
-  all buyers share one set, so make those identifiers hard to guess.
+  all buyers share one set, so make those identifiers hard to guess. There, one
+  completed purchase by someone else also blocks the identifier.
   Without a stable identifier, Detent cannot tell a re-signed purchase from a
   new one. (Thanks to [Selliksss](https://github.com/Selliksss), who caught
   this by running the demo.)
